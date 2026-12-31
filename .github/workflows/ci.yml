@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax check & ShellCheck
+        run: |
+          bash -n bin/test-monitor.sh tests/test_monitor.sh
+          shellcheck -x bin/test-monitor.sh tests/test_monitor.sh
+
+      - name: Run test suite
+        run: make test
+
+      - name: Verify staged install with custom PREFIX
+        run: |
+          make DESTDIR=/tmp/stage PREFIX=/opt/test-monitor install
+          test -x /tmp/stage/opt/test-monitor/bin/test-monitor.sh
+          grep -q '^ExecStart=/opt/test-monitor/bin/test-monitor.sh$' /tmp/stage/etc/systemd/system/test-monitor.service
+          /tmp/stage/opt/test-monitor/bin/test-monitor.sh --version
