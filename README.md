@@ -1,104 +1,76 @@
-# test-monitor (process -> https ping + restart log)
+# test-monitor
 
-## Описание
+Lightweight Linux process monitor (`bash` + `systemd` oneshot/timer + `logrotate`).
+Русская версия: [README.ru.md](README.ru.md).
 
-**test-monitor** - инструмент для мониторинга процессов в Linux.  
-По умолчанию он отслеживает процесс `test` и раз в минуту:
-- проверяет, запущен ли процесс;
-- если процесс работает — отправляет HTTPS-запрос на `https://test.com/monitoring/test/api`;
-- фиксирует **перезапуск процесса** (по времени старта из `/proc/<pid>/stat`) и пишет в лог `/var/log/monitoring.log`;
-- при недоступности сервера мониторинга также добавляет запись в лог.
+[![CI](https://github.com/valentinavdonin/test-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/valentinavdonin/test-monitor/actions/workflows/ci.yml)
 
-Мониторинг реализован как скрипт на `bash` и юниты `systemd` (oneshot + timer).  
-Запуск обеспечивается через `systemd`-таймер с периодичностью 1 минута и автозапуском при старте системы.
+## What it does
 
-### Основные возможности
-- ⏱ Ежеминутная проверка через `systemd`-таймер (`OnCalendar=*-*-* *:*:00`, `Persistent=true`).
-- 🔎 Надёжное определение перезапуска по `starttime` (поле 22 в `/proc/<pid>/stat`) в рамках одного `boot_id`.
-- 🌐 HTTPS-пинг сервера мониторинга только при реально работающем процессе.
-- 🧾 Логирование событий: перезапуск процесса и недоступность эндпоинта в `/var/log/monitoring.log`.
-- ⚙️ Конфигурация через `/etc/test-monitor/test-monitor.env`.
-- 🔒 Харденинг systemd: `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full`; запись разрешена только в нужные каталоги.
-- 🧰 Установка одной командой: `make install`.
+Every minute (`systemd` timer with `Persistent=true`), `test-monitor.sh`:
 
-## Установка
+1. Checks whether an exact process name (`PROC_NAME`, default `test`) is running via `pgrep -xo`.
+2. If running, reads `starttime` (field 22 of `/proc/<pid>/stat`, parsed safely after the last `) ` so spaces/parentheses in `comm` do not shift columns) and `/proc/sys/kernel/random/boot_id`.
+3. Logs a restart to `/var/log/monitoring.log` if `boot_id` matches the previous run and `starttime` changed.
+4. Atomically updates state in `/var/lib/test-monitor/state` (`mktemp` + `mv`).
+5. Sends an HTTPS ping to `MONITOR_URL` and logs the real `curl` exit code on failure.
 
-Требования: Linux с systemd, `curl`, права root.
+If the process is not running, it exits silently without hitting the endpoint.
+
+## Install
+
+Requires Linux with `systemd`, `curl`, `flock`, `pgrep`, and root privileges.
 
 ```bash
-git clone <your-remote-or-path> test-monitor
+git clone https://github.com/valentinavdonin/test-monitor.git
 cd test-monitor
 sudo make install
 ```
 
-Пути установки по умолчанию:
-- Cкрипт: `/usr/local/bin/test-monitor.sh`
-- Юниты: `/etc/systemd/system/test-monitor.service` и `/etc/systemd/system/test-monitor.timer`
-- Конфиг: `/etc/test-monitor/test-monitor.env`
-- State: `/var/lib/test-monitor/`
-- Лог: `/var/log/monitoring.log`
+Default paths:
+- Script: `/usr/local/bin/test-monitor.sh`
+- Units: `/etc/systemd/system/test-monitor.service`, `/etc/systemd/system/test-monitor.timer`
+- Config: `/etc/test-monitor/test-monitor.env`
+- State: `/var/lib/test-monitor/state`
+- Log: `/var/log/monitoring.log`
 - Logrotate: `/etc/logrotate.d/test-monitor`
 
-Переопределить префиксы можно так:
+`PREFIX` and `DESTDIR` are supported; `make install` updates `ExecStart=` in the installed service unit to match `PREFIX`:
+
 ```bash
-sudo make PREFIX=/opt install
+sudo make PREFIX=/opt/test-monitor install
 ```
 
-## Настройка
+## Configure
 
-Отредактируйте `/etc/test-monitor/test-monitor.env` (создаётся при установке):
+Edit `/etc/test-monitor/test-monitor.env`:
+
 ```bash
 PROC_NAME=test
 MONITOR_URL=https://test.com/monitoring/test/api
+# CURL_CONNECT_TIMEOUT=5
+# CURL_MAX_TIME=10
 # STATE_DIR=/var/lib/test-monitor
 # LOG_FILE=/var/log/monitoring.log
 # LOCK_FILE=/run/lock/test-monitor.lock
 ```
 
-Перечитайте юниты:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart test-monitor.timer
-```
+## Verify & Test
 
-## Проверка
+Run unit/integration tests locally (no root required):
 
 ```bash
-systemctl status test-monitor.timer
-sudo systemctl start test-monitor.service      # разовый запуск
-sudo tail -n 50 /var/log/monitoring.log
-journalctl -u test-monitor.service --since "10 min ago"
+make lint
+make test
 ```
 
-### Как протестировать без реального процесса `test`
-
-Создайте процесс с именем `test`:
-```bash
-bash -c 'exec -a test sleep infinity' &
-echo $!   # PID
-```
-
-Через минуту скрипт отработает, увидит процесс и постучится на мониторинг.  
-Теперь «перезапустим» процесс:
-```bash
-pkill -f '^test$'
-bash -c 'exec -a test sleep infinity' &
-```
-
-В `/var/log/monitoring.log` появится запись о перезапуске.
-
-## Удаление
+Check systemd state on a target host:
 
 ```bash
-sudo make uninstall
-# При желании вручную удалить:
-#   sudo rm -rf /etc/test-monitor /var/lib/test-monitor /var/log/monitoring.log
+make status
+make logs
 ```
 
-## Безопасность
+## License
 
-Юнит запускается как `root`, но с усилениями (`NoNewPrivileges`, `ProtectSystem=full`, `PrivateTmp`).  
-Запись разрешена только в: `/var/lib/test-monitor`, `/var/log/monitoring.log`, `/run/lock`.
-
-## Лицензия
-MIT
+MIT — see [LICENSE](LICENSE).
